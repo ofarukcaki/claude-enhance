@@ -147,9 +147,11 @@ export function parseReply(text: string): Reply {
     return questionOf(question.body)
   }
 
-  const [prompt] = blocks
-  if (blocks.length !== 1 || prompt === undefined || prompt.tag !== 'paste' || prompt.end === null) {
-    return { kind: 'unusable', reason: `the skill replied with ${blocks.length} fenced blocks instead of one paste block` }
+  // Other fenced blocks (a command in the notes, say) stay in the notes.
+  const pastes = blocks.filter(block => block.tag === 'paste')
+  const [prompt] = pastes
+  if (pastes.length !== 1 || prompt === undefined || prompt.end === null) {
+    return { kind: 'unusable', reason: `the skill replied with ${pastes.length} paste blocks instead of one` }
   }
   if (prompt.body.trim() === '') {
     return { kind: 'unusable', reason: 'the skill replied with an empty paste block' }

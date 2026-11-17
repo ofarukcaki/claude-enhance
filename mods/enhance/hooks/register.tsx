@@ -468,7 +468,13 @@ export const register: Register = on => {
   })
 
   on('prompt.submit', async ($, e, next) => {
-    await clear($)
+    // Keep a ready prompt that is not in the box yet: sending another prompt
+    // must not throw away minutes of work. Clear a failure, or a prompt that
+    // was in the box (most likely the one being sent now).
+    const current = await read($, run)
+    if (current.kind === 'failed' || (current.kind === 'ready' && current.isFilled)) {
+      await clear($)
+    }
     markTouched()
 
     return next(e)

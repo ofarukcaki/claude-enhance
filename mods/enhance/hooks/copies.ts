@@ -26,9 +26,36 @@ export type Place = 'beside-session' | 'new-workspace'
 
 const COPY_MODEL = 'claude-sonnet-5-5'
 const DENIED_TOOLS = 'Edit,Write,NotebookEdit,AskUserQuestion'
-const COPY_PERMISSION_MODE = 'bypassPermissions'
+// dontAsk runs only the tools in ALLOWED_TOOLS and denies every other call
+// without a prompt. The copy reads files, runs read-only git, and downloads
+// the prompting guide from platform.claude.com; nothing else.
+const COPY_PERMISSION_MODE = 'dontAsk'
+const ALLOWED_TOOLS = [
+  'Read',
+  'Grep',
+  'Glob',
+  'Bash(curl -fsSL https://platform.claude.com/*)',
+  'Bash(git log *)',
+  'Bash(git status)',
+  'Bash(git status *)',
+  'Bash(git rev-parse *)',
+  'Bash(git branch)',
+  'Bash(git branch *)',
+  'Bash(git show *)',
+  'Bash(git diff)',
+  'Bash(git diff *)',
+  'Bash(git remote -v)',
+  'Bash(ls)',
+  'Bash(ls *)',
+  'Bash(command -v *)',
+  'Bash(wc *)',
+  'Bash(head *)',
+].join(',')
+// No MCP servers in the copy: --strict-mcp-config ignores every other MCP config.
+const NO_MCP_SERVERS = '{"mcpServers":{}}'
 const COPY_SETTINGS = '{"disableAllHooks":true,"permissions":{"denyInsteadOfPrompting":true}}'
-const SCRATCH_ROOT = '/tmp/agents'
+const SCRATCH_FOLDER = 'claude-enhance'
+const HEADLESS_TIMEOUT_MS = 600_000
 const TOOL_CWD = '/'
 const AGENT_START_TIMEOUT_MS = 120_000
 const PROMPT_TIMEOUT_MS = 570_000
@@ -58,8 +85,13 @@ function copyFlags(plan: CopyPlan, isFirstTurn: boolean): string[] {
     COPY_MODEL,
     '--permission-mode',
     COPY_PERMISSION_MODE,
+    '--allowedTools',
+    ALLOWED_TOOLS,
     '--disallowedTools',
     DENIED_TOOLS,
+    '--strict-mcp-config',
+    '--mcp-config',
+    NO_MCP_SERVERS,
     '--settings',
     COPY_SETTINGS,
   ]
@@ -102,12 +134,20 @@ async function findInProjects($: EngineInterface, sessionId: string, action: rea
   return found.stdout
 }
 
-function draftDirOf(sessionId: string): string {
-  return `${SCRATCH_ROOT}/enhance-copy-${sessionId}`
+// $TMPDIR on macOS is a per-user folder with mode 0700, so other users cannot
+// read the draft. /tmp is the fallback when TMPDIR is not set.
+async function scratchRoot($: EngineInterface): Promise<string> {
+  const tmp = ((await $.env.get('TMPDIR')) ?? '/tmp').replace(/\/+$/, '')
+
+  return `${tmp === '' ? '/tmp' : tmp}/${SCRATCH_FOLDER}`
+}
+
+async function draftDirOf($: EngineInterface, sessionId: string): Promise<string> {
+  return `${await scratchRoot($)}/enhance-copy-${sessionId}`
 }
 
 async function forgetDraft($: EngineInterface, sessionId: string): Promise<void> {
-  const dir = draftDirOf(sessionId)
+  const dir = await draftDirOf($, sessionId)
   const removed = await runTool($, ['rm', '-rf', '--', dir])
   if (removed.exitCode !== 0) {
     throw new Error(`could not remove the draft folder ${dir}: ${removed.stderr.trim().slice(0, 200)}`)
@@ -115,7 +155,7 @@ async function forgetDraft($: EngineInterface, sessionId: string): Promise<void>
 }
 
 export async function withDraftFile<T>($: EngineInterface, sessionId: string, draft: string, use: (path: string) => Promise<T>): Promise<T> {
-  const path = `${draftDirOf(sessionId)}/draft.md`
+  const path = `${await draftDirOf($, sessionId)}/draft.md`
   try {
     await $.fs.write(path, draft)
     return await use(path)
@@ -151,18 +191,32 @@ export function headlessCopy($: EngineInterface, plan: CopyPlan): Copy {
       const running = $.process.spawn({ argv })
       child = running
 
+      // A hung `claude -p` would keep the row on "Enhancing…" forever, so stop it.
+      let isTimedOut = false
+      const timer = $.clock.after(HEADLESS_TIMEOUT_MS, () => {
+        isTimedOut = true
+        void running.return({ code: null, signal: 'SIGTERM' })
+      })
+
       let stdout = ''
       let stderr = ''
-      for await (const piece of running) {
-        if (piece.stream === 'stdout') {
-          stdout += piece.text
-        } else {
-          stderr += piece.text
+      try {
+        for await (const piece of running) {
+          if (piece.stream === 'stdout') {
+            stdout += piece.text
+          } else {
+            stderr += piece.text
+          }
         }
+      } finally {
+        timer.cancel()
       }
       child = null
       if (plan.cancel.isCancelled) {
         return { kind: 'cancelled' }
+      }
+      if (isTimedOut) {
+        return { kind: 'failed', reason: `the copy gave no reply in ${HEADLESS_TIMEOUT_MS / 60_000} minutes`, notes: stderr.trim().slice(-300) }
       }
 
       const ended = await running.result
