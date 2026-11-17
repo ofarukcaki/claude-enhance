@@ -50,6 +50,7 @@ const ALLOWED_TOOLS = [
   'Bash(command -v *)',
   'Bash(wc *)',
   'Bash(head *)',
+  'Bash(grep *)',
 ].join(',')
 // No MCP servers in the copy: --strict-mcp-config ignores every other MCP config.
 const NO_MCP_SERVERS = '{"mcpServers":{}}'
