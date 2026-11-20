@@ -144,7 +144,7 @@ export function parseReply(text: string): Reply {
   const pastes = blocks.filter(block => block.tag === 'paste')
   const [prompt] = pastes
   if (pastes.length !== 1 || prompt === undefined || prompt.end === null) {
-    return { kind: 'unusable', reason: `the skill replied with ${pastes.length} paste blocks instead of one` }
+    return { kind: 'unusable', reason: `the skill replied with ${pastes.length} paste blocks instead of one: ${text.trim().replace(/\s+/g, ' ').slice(0, 240)}` }
   }
   if (prompt.body.trim() === '') {
     return { kind: 'unusable', reason: 'the skill replied with an empty paste block' }
