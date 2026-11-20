@@ -3,29 +3,28 @@ export type Reply =
   | { kind: 'question'; question: string; options: string[] }
   | { kind: 'unusable'; reason: string }
 
-export type SlashCommand = { name: string; args: string }
-
 export type HeadlessResult = { kind: 'answered'; text: string } | { kind: 'failed'; reason: string }
+
+export type HeadlessReader = { rest: string; result: HeadlessResult | null }
 
 type Block = { tag: string; body: string; start: number; end: number | null }
 
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const FENCE = /^ {0,3}(`{3,}|~{3,})[ \t]*(\S*)/
 const OPTION = /^- (.+)$/
-const SLASH_COMMAND = /^(\/[\w:-]+)(?:\s+([\s\S]*))?$/
 
 export function isSessionId(text: string): boolean {
   return SESSION_ID.test(text)
 }
 
-export function valueAt(value: unknown, path: readonly string[]): unknown {
+function valueAt(value: unknown, path: readonly string[]): unknown {
   return path.reduce<unknown>(
     (at, key) => (typeof at === 'object' && at !== null && key in at ? (at as Record<string, unknown>)[key] : undefined),
     value,
   )
 }
 
-export function textAt(value: unknown, path: readonly string[]): string | null {
+function textAt(value: unknown, path: readonly string[]): string | null {
   const found = valueAt(value, path)
 
   return typeof found === 'string' ? found : null
@@ -39,51 +38,45 @@ function parseLine(line: string): unknown {
   }
 }
 
-export function parseHeadless(stdout: string): HeadlessResult {
-  const line = stdout
-    .split('\n')
-    .reverse()
-    .find(candidate => candidate.startsWith('{'))
-  const parsed = line === undefined ? undefined : parseLine(line)
-  if (parsed === undefined) {
-    return { kind: 'failed', reason: 'claude -p printed no JSON result' }
+function isPromptResult(event: unknown): boolean {
+  return textAt(event, ['type']) === 'result' && textAt(event, ['origin', 'kind']) !== 'task-notification'
+}
+
+function promptResultOf(line: string): HeadlessResult | null {
+  const event = parseLine(line)
+  if (!isPromptResult(event)) {
+    return null
   }
 
-  const text = textAt(parsed, ['result'])
-  if (valueAt(parsed, ['is_error']) === true || text === null) {
+  const text = textAt(event, ['result'])
+  if (valueAt(event, ['is_error']) === true || text === null) {
     return { kind: 'failed', reason: `claude -p failed: ${text ?? 'no text'}` }
   }
 
   return { kind: 'answered', text }
 }
 
-export function lastAssistantText(jsonl: string): string | null {
-  const texts = jsonl.split('\n').flatMap(line => {
-    const row = parseLine(line)
-    const content = textAt(row, ['type']) === 'assistant' ? valueAt(row, ['message', 'content']) : undefined
-    const blocks: unknown[] = Array.isArray(content) ? content : []
+export const HEADLESS_START: HeadlessReader = { rest: '', result: null }
 
-    return blocks.flatMap(block => (textAt(block, ['type']) === 'text' ? [textAt(block, ['text']) ?? ''] : []))
-  })
+export function readHeadless(reader: HeadlessReader, text: string): HeadlessReader {
+  if (reader.result !== null) {
+    return reader
+  }
 
-  return texts.at(-1) ?? null
+  const lines = (reader.rest + text).split('\n')
+  const rest = lines.pop() ?? ''
+  for (const line of lines) {
+    const result = promptResultOf(line)
+    if (result !== null) {
+      return { rest: '', result }
+    }
+  }
+
+  return { rest, result: null }
 }
 
-export function slashCommandOf(prompt: string): SlashCommand | null {
-  const found = SLASH_COMMAND.exec(prompt)
-
-  return found === null ? null : { name: found[1] ?? '', args: (found[2] ?? '').trim() }
-}
-
-export function isCommandTurn(jsonl: string, call: SlashCommand): boolean {
-  const tags = [`<command-name>${call.name}</command-name>`, `<command-args>${call.args}</command-args>`]
-
-  return jsonl.split('\n').some(line => {
-    const row = parseLine(line)
-    const content = textAt(row, ['type']) === 'user' ? textAt(row, ['message', 'content']) : null
-
-    return content !== null && tags.every(tag => content.includes(tag))
-  })
+export function headlessResultOf(reader: HeadlessReader): HeadlessResult {
+  return reader.result ?? promptResultOf(reader.rest) ?? { kind: 'failed', reason: 'claude -p printed no result for the prompt' }
 }
 
 function closeOf(lines: readonly string[], start: number, fence: string): number | null {

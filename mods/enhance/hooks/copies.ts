@@ -1,8 +1,6 @@
 import type { EngineInterface, ProcessRunInit, ProcessRunResult } from 'claude-code'
 
-import type { Seat } from '../types'
-import { isCommandTurn, isSessionId, lastAssistantText, parseHeadless, slashCommandOf, textAt, valueAt } from './reply'
-import type { SlashCommand } from './reply'
+import { HEADLESS_START, headlessResultOf, isSessionId, readHeadless } from './reply'
 
 export type Turn = { kind: 'reply'; text: string } | { kind: 'failed'; reason: string; notes: string } | { kind: 'cancelled' }
 
@@ -14,18 +12,14 @@ export type Copy = {
   close: () => Promise<void>
 }
 
-export type CopyPlan = {
+type CopyPlan = {
   sessionId: string
   parentId: string | null
-  cwd: string
   cancel: Cancel
-  onSeat: (seat: Seat) => Promise<void>
 }
 
-export type Place = 'beside-session' | 'new-workspace'
-
 const COPY_MODEL = 'claude-sonnet-5-5'
-const DENIED_TOOLS = 'Edit,Write,NotebookEdit,AskUserQuestion'
+const DENIED_TOOLS = 'Edit,Write,NotebookEdit,AskUserQuestion,WebFetch'
 // dontAsk runs only the tools in ALLOWED_TOOLS and denies every other call
 // without a prompt. The copy reads files, runs read-only git, and downloads
 // the prompting guide from platform.claude.com; nothing else.
@@ -54,27 +48,14 @@ const ALLOWED_TOOLS = [
 ].join(',')
 // No MCP servers in the copy: --strict-mcp-config ignores every other MCP config.
 const NO_MCP_SERVERS = '{"mcpServers":{}}'
-const COPY_SETTINGS = '{"disableAllHooks":true,"permissions":{"denyInsteadOfPrompting":true}}'
+const COPY_SETTINGS = '{"disableAllHooks":true,"permissions":{"denyInsteadOfPrompting":true},"env":{"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS":"1"}}'
 const SCRATCH_FOLDER = 'claude-enhance'
-const HEADLESS_TIMEOUT_MS = 600_000
 const TOOL_CWD = '/'
-const AGENT_START_TIMEOUT_MS = 120_000
-const PROMPT_TIMEOUT_MS = 570_000
-const SHELL_READY_TIMEOUT_MS = 180_000
-const PROBE_FIRST_WAIT_MS = 3000
-const PROBE_LONGEST_WAIT_MS = 30_000
-const PROBE_ID_RANGE = 1_000_000_000
-const START_TRIES = 30
-const PROMPT_TRIES = 60
-const NOT_READY = new Set(['agent_not_ready', 'agent_blocked'])
-const GONE = new Set(['pane_not_found', 'workspace_not_found'])
-const TRANSCRIPT_ROWS = '400'
-const TRANSCRIPT_TRIES = 4
-const TRANSCRIPT_RETRY_MS = 1000
-
-type Herdr = { ok: true; result: unknown } | { ok: false; code: string }
-
-class CopyCancelled extends Error {}
+const TURN_TIMEOUT_MS = 570_000
+const STDERR_TAIL_CHARS = 300
+const IMAGE_MARK = /\[Image #(\d+)\]/g
+const IMAGE_FILE = /\/(\d+)\.(?:png|jpe?g|gif|webp)$/
+const UID = /^\d+$/
 
 function runTool($: EngineInterface, argv: readonly string[], init: Omit<ProcessRunInit, 'cwd'> = {}): Promise<ProcessRunResult> {
   return $.process.run(argv, { ...init, cwd: TOOL_CWD })
@@ -105,34 +86,8 @@ function copyFlags(plan: CopyPlan, isFirstTurn: boolean): string[] {
   return [...shared, '--session-id', plan.sessionId, ...fork]
 }
 
-async function configDir($: EngineInterface): Promise<string | null> {
-  return (await $.env.get('CLAUDE_CONFIG_DIR')) ?? null
-}
-
 async function projectsDir($: EngineInterface): Promise<string> {
-  return `${(await configDir($)) ?? `${(await $.env.get('HOME')) ?? ''}/.claude`}/projects`
-}
-
-async function findInProjects($: EngineInterface, sessionId: string, action: readonly string[]): Promise<string> {
-  const found = await runTool($, [
-    'find',
-    '-H',
-    await projectsDir($),
-    '-mindepth',
-    '2',
-    '-maxdepth',
-    '2',
-    '(',
-    '-name',
-    `${sessionId}.jsonl`,
-    '-o',
-    '-name',
-    sessionId,
-    ')',
-    ...action,
-  ])
-
-  return found.stdout
+  return `${(await $.env.get('CLAUDE_CONFIG_DIR')) ?? `${(await $.env.get('HOME')) ?? ''}/.claude`}/projects`
 }
 
 // $TMPDIR on macOS is a per-user folder with mode 0700, so other users cannot
@@ -155,6 +110,34 @@ async function forgetDraft($: EngineInterface, sessionId: string): Promise<void>
   }
 }
 
+async function pastedImages($: EngineInterface, sessionId: string): Promise<string[]> {
+  try {
+    const uid = (await runTool($, ['id', '-u'])).stdout.trim()
+    if (!UID.test(uid)) {
+      return []
+    }
+    const found = await runTool($, ['find', `/tmp/claude-${uid}`, '-mindepth', '4', '-maxdepth', '4', '-type', 'f', '-path', `*/${sessionId}/images/*`])
+
+    return found.stdout.split('\n').filter(path => path !== '')
+  } catch {
+    return []
+  }
+}
+
+export async function withImagePaths($: EngineInterface, sessionId: string, draft: string): Promise<string> {
+  const numbers = [...new Set([...draft.matchAll(IMAGE_MARK)].flatMap(mark => mark[1] ?? []))]
+  if (numbers.length === 0 || !isSessionId(sessionId)) {
+    return draft
+  }
+  const images = await pastedImages($, sessionId)
+  const lines = numbers.flatMap(number => {
+    const path = images.find(image => IMAGE_FILE.exec(image)?.[1] === number)
+    return path === undefined ? [] : [`[Image #${number}] is the file ${path}`]
+  })
+
+  return lines.length === 0 ? draft : `${draft}\n\n${lines.join('\n')}`
+}
+
 export async function withDraftFile<T>($: EngineInterface, sessionId: string, draft: string, use: (path: string) => Promise<T>): Promise<T> {
   const path = `${await draftDirOf($, sessionId)}/draft.md`
   try {
@@ -165,16 +148,42 @@ export async function withDraftFile<T>($: EngineInterface, sessionId: string, dr
   }
 }
 
-export async function forgetCopy($: EngineInterface, sessionId: string): Promise<void> {
-  if (isSessionId(sessionId)) {
-    await findInProjects($, sessionId, ['-exec', 'rm', '-rf', '{}', '+'])
-    await forgetDraft($, sessionId)
+async function forgetSessionFiles($: EngineInterface, sessionId: string): Promise<void> {
+  const projects = await projectsDir($)
+  const removed = await runTool($, [
+    'find',
+    '-H',
+    projects,
+    '-mindepth',
+    '2',
+    '-maxdepth',
+    '2',
+    '(',
+    '-name',
+    `${sessionId}.jsonl`,
+    '-o',
+    '-name',
+    sessionId,
+    ')',
+    '-exec',
+    'rm',
+    '-rf',
+    '{}',
+    '+',
+  ])
+  if (removed.exitCode !== 0) {
+    throw new Error(`could not remove the copy's session files under ${projects}: ${removed.stderr.trim().slice(0, 200)}`)
   }
 }
 
-function checkCancel(cancel: Cancel): void {
-  if (cancel.isCancelled) {
-    throw new CopyCancelled()
+export async function forgetCopy($: EngineInterface, sessionId: string): Promise<void> {
+  if (!isSessionId(sessionId)) {
+    return
+  }
+  const [files, draft] = await Promise.allSettled([forgetSessionFiles($, sessionId), forgetDraft($, sessionId)])
+  const failed = [files, draft].flatMap(step => (step.status === 'rejected' ? [step.reason instanceof Error ? step.reason.message : String(step.reason)] : []))
+  if (failed.length > 0) {
+    throw new Error(failed.join('; '))
   }
 }
 
@@ -187,281 +196,54 @@ export function headlessCopy($: EngineInterface, plan: CopyPlan): Copy {
       if (plan.cancel.isCancelled) {
         return { kind: 'cancelled' }
       }
-      const argv = ['claude', '-p', '--output-format', 'json', ...copyFlags(plan, isFirstTurn), '--', text]
+      const argv = ['claude', '-p', '--output-format', 'stream-json', '--verbose', ...copyFlags(plan, isFirstTurn), '--', text]
       isFirstTurn = false
       const running = $.process.spawn({ argv })
       child = running
+      const deadline = new AbortController()
+      let isLate = false
+      void $.clock
+        .sleep(TURN_TIMEOUT_MS, { signal: deadline.signal })
+        .then(() => {
+          isLate = true
+          return running.return({ code: null, signal: 'SIGTERM' })
+        })
+        .catch(() => undefined)
 
-      // A hung `claude -p` would keep the row on "Enhancing…" forever, so stop it.
-      let isTimedOut = false
-      const timer = $.clock.after(HEADLESS_TIMEOUT_MS, () => {
-        isTimedOut = true
-        void running.return({ code: null, signal: 'SIGTERM' })
-      })
-
-      let stdout = ''
-      let stderr = ''
+      let reader = HEADLESS_START
+      let stderrTail = ''
       try {
         for await (const piece of running) {
           if (piece.stream === 'stdout') {
-            stdout += piece.text
+            reader = readHeadless(reader, piece.text)
           } else {
-            stderr += piece.text
+            stderrTail = (stderrTail + piece.text).slice(-STDERR_TAIL_CHARS)
           }
         }
       } finally {
-        timer.cancel()
+        deadline.abort()
+        child = null
       }
-      child = null
       if (plan.cancel.isCancelled) {
         return { kind: 'cancelled' }
       }
-      if (isTimedOut) {
-        return { kind: 'failed', reason: `the copy gave no reply in ${HEADLESS_TIMEOUT_MS / 60_000} minutes`, notes: stderr.trim().slice(-300) }
-      }
 
+      const parsed = headlessResultOf(reader)
+      if (parsed.kind === 'answered') {
+        return { kind: 'reply', text: parsed.text }
+      }
+      if (isLate) {
+        return { kind: 'failed', reason: `the copy's turn did not end in ${TURN_TIMEOUT_MS / 1000} s`, notes: stderrTail.trim() }
+      }
       const ended = await running.result
-      const parsed = parseHeadless(stdout)
-      if (parsed.kind === 'failed') {
-        const why = ended.code === 0 ? parsed.reason : `${parsed.reason} (exit ${ended.code ?? ended.signal}: ${stderr.trim().slice(-300)})`
-        return { kind: 'failed', reason: why, notes: '' }
-      }
+      const why = ended.code === 0 ? parsed.reason : `${parsed.reason} (exit ${ended.code ?? ended.signal}: ${stderrTail.trim()})`
 
-      return { kind: 'reply', text: parsed.text }
+      return { kind: 'failed', reason: why, notes: '' }
     },
     stop: async () => {
       await child?.return({ code: null, signal: 'SIGTERM' })
       await forgetCopy($, plan.sessionId)
     },
     close: () => forgetCopy($, plan.sessionId),
-  }
-}
-
-async function herdr($: EngineInterface, args: readonly string[], timeoutMs = 60_000): Promise<Herdr> {
-  const ran = await runTool($, ['herdr', ...args], { timeoutMs })
-  const output = ran.exitCode === 0 ? ran.stdout : ran.stderr
-  if (ran.exitCode === 0 && output.trim() === '') {
-    return { ok: true, result: null }
-  }
-  try {
-    const parsed: unknown = JSON.parse(output)
-    if (ran.exitCode === 0) {
-      return { ok: true, result: valueAt(parsed, ['result']) }
-    }
-    return { ok: false, code: textAt(parsed, ['error', 'code']) ?? `exit ${ran.exitCode}` }
-  } catch {
-    return { ok: false, code: `exit ${ran.exitCode}: ${output.trim().slice(0, 200)}` }
-  }
-}
-
-export async function isHerdrRunning($: EngineInterface): Promise<boolean> {
-  try {
-    const status = await runTool($, ['herdr', 'status', 'server'])
-    return status.exitCode === 0 && /^status: running$/m.test(status.stdout)
-  } catch {
-    return false
-  }
-}
-
-async function openSeat($: EngineInterface, place: Place, cwd: string): Promise<Seat> {
-  if (place === 'beside-session') {
-    const split = await herdr($, ['pane', 'split', '--current', '--direction', 'down', '--cwd', cwd, '--no-focus'])
-    const pane = split.ok ? textAt(split.result, ['pane', 'pane_id']) : null
-    if (pane === null) {
-      throw new Error(`herdr could not split a pane: ${split.ok ? 'no pane id' : split.code}`)
-    }
-    return { kind: 'pane', id: pane, pane }
-  }
-
-  const created = await herdr($, ['workspace', 'create', '--cwd', cwd, '--label', 'enhance', '--no-focus'])
-  const workspace = created.ok ? textAt(created.result, ['workspace', 'workspace_id']) : null
-  const pane = created.ok ? textAt(created.result, ['root_pane', 'pane_id']) : null
-  if (workspace === null || pane === null) {
-    throw new Error(`herdr could not create a workspace: ${created.ok ? 'no workspace or pane id' : created.code}`)
-  }
-
-  return { kind: 'workspace', id: workspace, pane }
-}
-
-export async function closeSeat($: EngineInterface, seat: Seat): Promise<boolean> {
-  const closed = await herdr($, [seat.kind, 'close', seat.id])
-
-  return closed.ok || GONE.has(closed.code)
-}
-
-function shellQuote(text: string): string {
-  return `'${text.replaceAll("'", `'\\''`)}'`
-}
-
-async function typeInPane($: EngineInterface, pane: string, command: string, purpose: string): Promise<void> {
-  const typed = await herdr($, ['pane', 'run', pane, command])
-  if (!typed.ok) {
-    throw new Error(`herdr could not ${purpose} in pane ${pane}: ${typed.code}`)
-  }
-}
-
-async function waitShellReady($: EngineInterface, pane: string, cancel: Cancel): Promise<void> {
-  const seed = Math.floor(Math.random() * PROBE_ID_RANGE)
-  const answer = `shell-ready-${seed + 1}`
-  const probe = `echo shell-ready-$((${seed}+1))`
-  const deadline = (await $.clock.now()) + SHELL_READY_TIMEOUT_MS
-  let waitMs = PROBE_FIRST_WAIT_MS
-  for (let leftMs = SHELL_READY_TIMEOUT_MS; leftMs > 0; leftMs = deadline - (await $.clock.now())) {
-    checkCancel(cancel)
-    await typeInPane($, pane, probe, 'check that the shell is ready')
-    const seen = await herdr($, ['pane', 'wait-output', pane, '--match', answer, '--timeout', String(Math.min(waitMs, leftMs))])
-    if (seen.ok) {
-      return
-    }
-    if (seen.code !== 'timeout') {
-      throw new Error(`herdr could not read pane ${pane}: ${seen.code}`)
-    }
-    waitMs = Math.min(waitMs * 2, PROBE_LONGEST_WAIT_MS)
-  }
-  throw new Error(`the shell in pane ${pane} ran no typed command in ${SHELL_READY_TIMEOUT_MS / 1000} s`)
-}
-
-async function startAgent($: EngineInterface, name: string, pane: string, plan: CopyPlan): Promise<void> {
-  checkCancel(plan.cancel)
-  await waitShellReady($, pane, plan.cancel)
-  const account = await configDir($)
-  const env = `export CLAUDE_TOOLS_PLAIN=1; ${account === null ? 'unset CLAUDE_CONFIG_DIR' : `export CLAUDE_CONFIG_DIR=${shellQuote(account)}`}`
-  await typeInPane($, pane, env, "set the copy's account")
-
-  for (let attempt = 1; ; attempt += 1) {
-    checkCancel(plan.cancel)
-    const started = await herdr(
-      $,
-      ['agent', 'start', name, '--kind', 'claude', '--pane', pane, '--timeout', String(AGENT_START_TIMEOUT_MS), '--', ...copyFlags(plan, true)],
-      AGENT_START_TIMEOUT_MS + 30_000,
-    )
-    if (started.ok) {
-      return
-    }
-    checkCancel(plan.cancel)
-    if (started.code === 'agent_not_ready') {
-      throw new Error(`the copy is blocked at startup; its screen ended: ${(await screenOf($, name)).slice(-400)}`)
-    }
-    if (started.code !== 'agent_pane_busy' || attempt === START_TRIES) {
-      throw new Error(`herdr could not start the copy: ${started.code}`)
-    }
-    await $.clock.sleep(1000)
-  }
-}
-
-async function promptAgent($: EngineInterface, name: string, text: string, cancel: Cancel): Promise<Herdr> {
-  for (let attempt = 1; ; attempt += 1) {
-    checkCancel(cancel)
-    const prompted = await herdr($, ['agent', 'prompt', name, text, '--wait', '--timeout', String(PROMPT_TIMEOUT_MS)], PROMPT_TIMEOUT_MS + 30_000)
-    if (prompted.ok || !NOT_READY.has(prompted.code) || attempt === PROMPT_TRIES) {
-      return prompted
-    }
-    await $.clock.sleep(1000)
-  }
-}
-
-async function screenOf($: EngineInterface, name: string): Promise<string> {
-  const read = await runTool($, ['herdr', 'agent', 'read', name, '--source', 'visible', '--lines', '40'])
-
-  return read.exitCode === 0 ? read.stdout.trim() : ''
-}
-
-async function transcriptPath($: EngineInterface, sessionId: string): Promise<string | null> {
-  const found = await findInProjects($, sessionId, ['-type', 'f'])
-  const path = found.split('\n')[0]?.trim() ?? ''
-
-  return path === '' ? null : path
-}
-
-async function transcriptRows($: EngineInterface, path: string | null): Promise<number> {
-  if (path === null) {
-    return 0
-  }
-  const counted = await runTool($, ['wc', '-l', path])
-
-  return Number.parseInt(counted.stdout.trim(), 10) || 0
-}
-
-async function commandRows($: EngineInterface, path: string, call: SlashCommand): Promise<string | null> {
-  const rows = await runTool($, ['grep', '-F', '--', `<command-name>${call.name}</command-name>`, path])
-
-  return rows.isStdoutTruncated ? null : rows.stdout
-}
-
-async function replyAfter($: EngineInterface, sessionId: string, rowsBefore: number, call: SlashCommand | null): Promise<Turn> {
-  const path = await transcriptPath($, sessionId)
-  if (path === null) {
-    return { kind: 'failed', reason: 'the copy left no transcript', notes: '' }
-  }
-
-  for (let attempt = 1; ; attempt += 1) {
-    const tail = await runTool($, ['sh', '-c', 'tail -n "+$1" "$2" | tail -n "$3"', 'sh', String(rowsBefore + 1), path, TRANSCRIPT_ROWS])
-    if (tail.isStdoutTruncated) {
-      return { kind: 'failed', reason: 'the copy transcript tail is over 4 MiB', notes: '' }
-    }
-    const text = lastAssistantText(tail.stdout)
-    const commands = call === null ? null : await commandRows($, path, call)
-    if (commands === null && call !== null) {
-      return { kind: 'failed', reason: 'the copy transcript rows that name the command are over 4 MiB', notes: text ?? '' }
-    }
-    const isLoaded = call === null || isCommandTurn(commands ?? '', call)
-    if (text !== null && isLoaded) {
-      return { kind: 'reply', text }
-    }
-    if (attempt === TRANSCRIPT_TRIES) {
-      const reason = isLoaded ? 'the copy wrote no reply to this turn' : `the copy did not load ${call?.name}`
-      return { kind: 'failed', reason, notes: text ?? '' }
-    }
-    await $.clock.sleep(TRANSCRIPT_RETRY_MS)
-  }
-}
-
-export function herdrCopy($: EngineInterface, plan: CopyPlan, place: Place): Copy {
-  const name = `enhance-${plan.sessionId.slice(0, 8)}`
-  let seat: Seat | null = null
-
-  const send = async (text: string): Promise<Turn> => {
-    if (seat === null) {
-      checkCancel(plan.cancel)
-      seat = await openSeat($, place, plan.cwd)
-      await plan.onSeat(seat)
-      await startAgent($, name, seat.pane, plan)
-    }
-
-    const rowsBefore = await transcriptRows($, await transcriptPath($, plan.sessionId))
-    const prompted = await promptAgent($, name, text, plan.cancel)
-    checkCancel(plan.cancel)
-    if (!prompted.ok) {
-      return { kind: 'failed', reason: `herdr could not prompt the copy: ${prompted.code}`, notes: await screenOf($, name) }
-    }
-    if (textAt(prompted.result, ['agent', 'agent_status']) === 'blocked') {
-      return { kind: 'failed', reason: 'the copy stopped at a question or approval; Details shows its screen', notes: await screenOf($, name) }
-    }
-
-    return replyAfter($, plan.sessionId, rowsBefore, slashCommandOf(text))
-  }
-
-  return {
-    send: async text => {
-      try {
-        return await send(text)
-      } catch (error) {
-        if (error instanceof CopyCancelled || plan.cancel.isCancelled) {
-          return { kind: 'cancelled' }
-        }
-        throw error
-      }
-    },
-    stop: async () => {
-      if (seat !== null && (await closeSeat($, seat))) {
-        await forgetCopy($, plan.sessionId)
-      }
-    },
-    close: async () => {
-      if (seat !== null && !(await closeSeat($, seat))) {
-        throw new Error(`herdr could not close the copy's ${seat.kind} ${seat.id}; close it yourself`)
-      }
-      await forgetCopy($, plan.sessionId)
-    },
   }
 }

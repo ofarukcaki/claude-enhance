@@ -5,8 +5,8 @@ This repo is a private fork of the `/enhance` mod and the `/enhance-prompt` skil
 | | |
 | --- | --- |
 | Source | `github.com/OmerFarukOruc/nixos-config` |
-| Pinned commit | `8d788c2270ecfa0c8f441ab6bc70dddb73fa9b53` |
-| Imported | 2026-11-17, from the friend's install guide |
+| Pinned commit | `dfecdccd2d7539d03d04362e9e64e2a8a8fb06a2` |
+| Imported | 2026-11-17; merged up to this commit on 2026-11-20 |
 
 The first commit of this repo holds the upstream files byte for byte. Every later commit is ours.
 
