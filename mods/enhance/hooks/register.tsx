@@ -4,6 +4,7 @@ import type { Elements, EngineInterface, Register, RenderSurface } from 'claude-
 import type { Receiver, Run, RunOutcome, RunRecord, Session } from '../types'
 import { forgetCopy, headlessCopy, withDraftFile, withImagePaths } from './copies'
 import type { Cancel, Copy } from './copies'
+import { guideWords } from './guides'
 import { parseReply } from './reply'
 
 const NOTES_PANE = 'enhance-notes'
@@ -54,7 +55,11 @@ type Brief = { model: string; receiver: Receiver; draft: string }
 
 async function converse($: EngineInterface, copy: Copy, copyId: string, brief: Brief): Promise<RunOutcome> {
   const command = `/enhance-prompt for ${brief.model}, destination chat, the receiver is ${RECEIVER_WORDS[brief.receiver]}`
-  let turn = await withDraftFile($, copyId, brief.draft, path => copy.send(`${command}, the file ${path} holds the draft`))
+  let turn = await withDraftFile($, copyId, brief.draft, async path => {
+    const guides = await guideWords($, path.slice(0, path.lastIndexOf('/')), brief.model)
+
+    return copy.send(`${command}, the file ${path} holds the draft${guides}`)
+  })
   for (;;) {
     if (turn.kind !== 'reply') {
       return turn

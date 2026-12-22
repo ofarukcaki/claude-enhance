@@ -18,17 +18,22 @@ type CopyPlan = {
   cancel: Cancel
 }
 
-const COPY_MODEL = 'claude-sonnet-5-5'
+const COPY_MODEL = 'claude-sonnet-5-6'
+// Low read the guides and the conversation as the skill asks, in the least time
+// (README, 2026-12-22). Raise it when prompts start to miss context.
+const COPY_EFFORT = 'low'
 const DENIED_TOOLS = 'Edit,Write,NotebookEdit,AskUserQuestion,WebFetch'
 // dontAsk runs only the tools in ALLOWED_TOOLS and denies every other call
-// without a prompt. The copy reads files, runs read-only git, and downloads
-// the prompting guide from platform.claude.com; nothing else.
+// without a prompt. The copy reads files, runs read-only git, and downloads a
+// prompting guide from platform.claude.com that the mod did not hand it; nothing else.
 const COPY_PERMISSION_MODE = 'dontAsk'
 const ALLOWED_TOOLS = [
   'Read',
   'Grep',
   'Glob',
   'Bash(curl -fsSL https://platform.claude.com/*)',
+  'Bash(curl -fsSL "https://platform.claude.com/*)',
+  "Bash(curl -fsSL 'https://platform.claude.com/*)",
   'Bash(git log *)',
   'Bash(git status)',
   'Bash(git status *)',
@@ -39,6 +44,8 @@ const ALLOWED_TOOLS = [
   'Bash(git diff)',
   'Bash(git diff *)',
   'Bash(git remote -v)',
+  'Bash(git -C * rev-parse HEAD)',
+  'Bash(git -C * branch --show-current)',
   'Bash(ls)',
   'Bash(ls *)',
   'Bash(command -v *)',
@@ -65,6 +72,8 @@ function copyFlags(plan: CopyPlan, isFirstTurn: boolean): string[] {
   const shared = [
     '--model',
     COPY_MODEL,
+    '--effort',
+    COPY_EFFORT,
     '--permission-mode',
     COPY_PERMISSION_MODE,
     '--allowedTools',
