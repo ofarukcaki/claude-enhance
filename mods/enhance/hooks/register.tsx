@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Elements, EngineInterface, Register, RenderSurface } from 'claude-code'
 
-import type { Receiver, Run, RunOutcome, RunRecord, Session } from '../types'
+import type { Delivery, Receiver, Run, RunOutcome, RunRecord, Session } from '../types'
 import { forgetCopy, headlessCopy, withDraftFile, withImagePaths } from './copies'
 import type { Cancel, Copy } from './copies'
 import { guideWords } from './guides'
@@ -11,9 +11,9 @@ const NOTES_PANE = 'enhance-notes'
 const IDLE: Run = { kind: 'idle' }
 const BULLET_LABEL = /^([-*+] )([^:*\n]{1,40}):(?= )/gm
 
-const run = atom({ plugin: 'enhance', key: 'run' } as const, IDLE, { shape: 'run-4' })
+const run = atom({ plugin: 'enhance', key: 'run' } as const, IDLE, { shape: 'run-5' })
 
-type ActiveRun = { id: string; cancel: Cancel; copy: Copy | null; boxAtStart: string; isBoxTouched: boolean; done: Promise<void> }
+type ActiveRun = { id: string; delivery: Delivery; cancel: Cancel; copy: Copy | null; boxAtStart: string; isBoxTouched: boolean; done: Promise<void> }
 
 const SESSION_END_WAIT_MS = 1200
 const RECEIVER_WORDS: Record<Receiver, string> = { 'this-conversation': 'this conversation', 'new-session': 'a new session' }
@@ -87,7 +87,24 @@ function restoreOf(boxText: string, fallback: string): string {
 
 const CANCELLED: RunOutcome = { kind: 'cancelled' }
 
-async function settle($: EngineInterface, me: ActiveRun, draft: string, outcome: RunOutcome): Promise<RunOutcome> {
+async function sendPrompt($: EngineInterface, ready: Ready): Promise<void> {
+  let refusal: string | null = null
+  try {
+    refusal = (await $.prompt.submit({ text: ready.prompt, asUser: true })).drop ?? null
+  } catch (error) {
+    refusal = reasonOf(error)
+  }
+  await transition(
+    $,
+    cur => (cur.kind === 'ready' && cur.sending === 'queued' && cur.prompt === ready.prompt ? cur : null),
+    cur => ({ ...cur, sending: refusal === null ? 'sent' : 'no' }),
+  )
+  if (refusal !== null) {
+    $.ui.toast(`The enhanced prompt was not sent: ${refusal}`)
+  }
+}
+
+async function settle($: EngineInterface, me: ActiveRun, sessionId: string, draft: string, outcome: RunOutcome): Promise<RunOutcome> {
   if (outcome.kind === 'cancelled') {
     return outcome
   }
@@ -97,7 +114,7 @@ async function settle($: EngineInterface, me: ActiveRun, draft: string, outcome:
     return me.cancel.isCancelled ? CANCELLED : outcome
   }
   if (outcome.kind === 'failed') {
-    return (await commit($, me, { ...outcome, draft })) ? outcome : CANCELLED
+    return (await commit($, me, { ...outcome, draft, delivery: me.delivery })) ? outcome : CANCELLED
   }
 
   const box = await $.prompt.read()
@@ -105,9 +122,33 @@ async function settle($: EngineInterface, me: ActiveRun, draft: string, outcome:
     return CANCELLED
   }
   const restore = restoreOf(box.text, draft)
+  if (me.delivery === 'send') {
+    // After a /clear or /resume the prompt belongs to another conversation, so hold it for the person.
+    const isSameSession = (await $.session.id()) === sessionId
+    const ready: Ready = {
+      kind: 'ready',
+      restore,
+      prompt: outcome.prompt,
+      notes: outcome.notes,
+      isFilled: false,
+      sending: isSameSession ? 'queued' : 'no',
+    }
+    if (!(await commit($, me, ready))) {
+      return CANCELLED
+    }
+    if (isSameSession) {
+      // Not awaited: the submit resolves only once the session is idle.
+      void sendPrompt($, ready)
+    } else {
+      $.ui.toast('The session changed, so the enhanced prompt was not sent')
+    }
+    await openNotes($)
+
+    return outcome
+  }
   const isUntouched = !me.isBoxTouched && box.text === me.boxAtStart
   const isFilled = isUntouched && (await $.prompt.fill({ text: outcome.prompt })).isFilled
-  if (!(await commit($, me, { kind: 'ready', restore, prompt: outcome.prompt, notes: outcome.notes, isFilled }))) {
+  if (!(await commit($, me, { kind: 'ready', restore, prompt: outcome.prompt, notes: outcome.notes, isFilled, sending: 'no' }))) {
     return CANCELLED
   }
   await openNotes($)
@@ -174,10 +215,10 @@ async function runCopy($: EngineInterface, me: ActiveRun, copyId: string, draft:
     await setRun($, { kind: 'running', runId: me.id, copyId })
     run.startedAt = await $.clock.now()
     run.session = await sessionOf($)
-    run.outcome = await settle($, me, draft, await replyOf($, me, copyId, run.session, draft))
+    run.outcome = await settle($, me, run.session.id, draft, await replyOf($, me, copyId, run.session, draft))
   } catch (error) {
     run.outcome = me.cancel.isCancelled ? CANCELLED : { kind: 'failed', reason: reasonOf(error), notes: '' }
-    await commit($, me, { kind: 'failed', reason: reasonOf(error), notes: '', draft })
+    await commit($, me, { kind: 'failed', reason: reasonOf(error), notes: '', draft, delivery: me.delivery })
   } finally {
     recordWrite = keepRecord($, run)
     if (active === me) {
@@ -189,7 +230,7 @@ async function runCopy($: EngineInterface, me: ActiveRun, copyId: string, draft:
   }
 }
 
-function enhance($: EngineInterface, draft: string, boxAtStart: string): void {
+function enhance($: EngineInterface, draft: string, boxAtStart: string, delivery: Delivery): void {
   if (active !== null && !active.cancel.isCancelled) {
     $.ui.toast('An enhancement is already running')
     return
@@ -197,6 +238,7 @@ function enhance($: EngineInterface, draft: string, boxAtStart: string): void {
 
   const me: ActiveRun = {
     id: crypto.randomUUID(),
+    delivery,
     cancel: { isCancelled: false },
     copy: null,
     boxAtStart,
@@ -258,7 +300,7 @@ async function moveBox($: EngineInterface, isFilled: boolean, textOf: (ready: Re
   const box = await $.prompt.read()
   const from = await transition(
     $,
-    cur => (cur.kind === 'ready' && cur.isFilled !== isFilled ? cur : null),
+    cur => (cur.kind === 'ready' && cur.sending === 'no' && cur.isFilled !== isFilled ? cur : null),
     ready => ({ ...ready, isFilled, restore: isFilled ? restoreOf(box.text, ready.restore) : ready.restore }),
   )
   if (from === null || (await $.prompt.fill({ text: textOf(from) })).isFilled) {
@@ -293,7 +335,7 @@ async function retry($: EngineInterface): Promise<void> {
   const box = await $.prompt.read()
   const current = await read($, run)
   if (current.kind === 'failed') {
-    enhance($, current.draft, box.text)
+    enhance($, current.draft, box.text, current.delivery)
   }
 }
 
@@ -350,11 +392,19 @@ function retryButton({ Button }: Ui, $: EngineInterface, site: Site) {
   return <Button key={`${site}-retry`} label="Retry" variant="primary" onPress={() => retry($)} />
 }
 
+function readyLabel(ready: Ready): string {
+  if (ready.sending !== 'no') {
+    return ready.sending === 'sent' ? 'Enhanced prompt was sent' : 'Enhanced prompt sends when this turn ends'
+  }
+
+  return ready.isFilled ? 'Enhanced prompt is in the box' : 'Enhanced prompt is ready'
+}
+
 function readyActions({ Button, Text }: Ui, $: EngineInterface, ready: Ready, site: Site) {
   return [
     <Text color="success">✓</Text>,
-    <Text>{ready.isFilled ? 'Enhanced prompt is in the box' : 'Enhanced prompt is ready'}</Text>,
-    !ready.isFilled && <Button key={`${site}-use`} label="Use prompt" variant="primary" onPress={() => usePrompt($)} />,
+    <Text>{readyLabel(ready)}</Text>,
+    !ready.isFilled && ready.sending === 'no' && <Button key={`${site}-use`} label="Use prompt" variant="primary" onPress={() => usePrompt($)} />,
     <Button
       key={`${site}-copy`}
       label="Copy prompt"
@@ -372,7 +422,7 @@ function readyRow(ui: Ui, $: EngineInterface, ready: Ready) {
     <Box flexWrap="wrap" columnGap={1}>
       {readyActions(ui, $, ready, 'band')}
       <Button key="notes" label="Notes" onPress={() => openNotes($)} />
-      {dismissButton(ui, $, 'band')}
+      {ready.sending !== 'queued' && dismissButton(ui, $, 'band')}
     </Box>
   )
 }
@@ -407,7 +457,7 @@ function readyPane(ui: Ui, $: EngineInterface, ready: Ready) {
     <Box flexDirection="column" rowGap={1}>
       <Box flexWrap="wrap" columnGap={1}>
         {readyActions(ui, $, ready, 'pane')}
-        {dismissButton(ui, $, 'pane')}
+        {ready.sending !== 'queued' && dismissButton(ui, $, 'pane')}
       </Box>
       <Box flexDirection="column">
         <Text weight="bold">Notes</Text>
@@ -457,6 +507,12 @@ export const register: Register = on => {
       argumentHint: '<draft>',
       immediate: true,
     })
+    await $.command.register({
+      name: 'enhanced',
+      description: 'Enhance a draft with /enhance-prompt and send the result right away',
+      argumentHint: '<draft>',
+      immediate: true,
+    })
 
     return next(e)
   })
@@ -468,7 +524,19 @@ export const register: Register = on => {
       return {}
     }
 
-    enhance($, draft, '')
+    enhance($, draft, '', 'box')
+
+    return {}
+  })
+
+  on('command.run', { command: 'enhanced' }, async ($, e) => {
+    const draft = e.args.trim()
+    if (draft === '') {
+      $.ui.toast('Type the draft after /enhanced')
+      return {}
+    }
+
+    enhance($, draft, '', 'send')
 
     return {}
   })
@@ -497,10 +565,10 @@ export const register: Register = on => {
 
   on('prompt.submit', async ($, e, next) => {
     // Keep a ready prompt that is not in the box yet: sending another prompt
-    // must not throw away minutes of work. Clear a failure, or a prompt that
-    // was in the box (most likely the one being sent now).
+    // must not throw away minutes of work. Clear a failure, a prompt /enhanced
+    // already sent, or one that was in the box (most likely the one being sent now).
     const current = await read($, run)
-    if (current.kind === 'failed' || (current.kind === 'ready' && current.isFilled)) {
+    if (current.kind === 'failed' || (current.kind === 'ready' && (current.isFilled || current.sending === 'sent'))) {
       await clear($)
     }
     markTouched()

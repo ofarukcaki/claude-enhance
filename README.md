@@ -3,6 +3,7 @@
 Private fork of a friend's Claude Code add-on. See `UPSTREAM.md` for the source and the pinned commit.
 
 - `/enhance <draft>` (the mod in `mods/enhance`) starts a copy of the current session on Sonnet 5.6. The copy runs `/enhance-prompt` and puts the finished prompt in the prompt box. A row above the prompt box shows the progress.
+- `/enhanced <draft>` does the same, then sends the finished prompt without waiting for Enter. While a turn runs, the prompt waits for that turn to end. A failed run sends nothing.
 - `/enhance-prompt` (the skill in `skills/enhance-prompt`) rewrites a rough draft into a prompt for a new Claude session. It follows the target model's prompting guide from `platform.claude.com`. The mod downloads the guide pages and hands them to the copy.
 
 ## Install on this Mac

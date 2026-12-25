@@ -1,8 +1,10 @@
+export type Delivery = 'box' | 'send'
+
 export type Run =
   | { kind: 'idle' }
   | { kind: 'running'; runId: string; copyId: string }
-  | { kind: 'ready'; restore: string; prompt: string; notes: string; isFilled: boolean }
-  | { kind: 'failed'; reason: string; notes: string; draft: string }
+  | { kind: 'ready'; restore: string; prompt: string; notes: string; isFilled: boolean; sending: 'no' | 'queued' | 'sent' }
+  | { kind: 'failed'; reason: string; notes: string; draft: string; delivery: Delivery }
 
 export type Receiver = 'this-conversation' | 'new-session'
 
