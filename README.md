@@ -1,3 +1,5 @@
+![Turn rough drafts into clear prompts. Two Claude Code windows show the same draft, "esc wont close modal", rewritten into a clear prompt. With /enhance the prompt waits in the prompt box until you press Enter. With /enhanced it is sent right away.](docs/enhance.png)
+
 # claude-enhance
 
 Private fork of a friend's Claude Code add-on. See `UPSTREAM.md` for the source and the pinned commit.
